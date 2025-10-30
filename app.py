@@ -1,85 +1,144 @@
-import os
-from flask import Flask, request, jsonify, render_template
-import pymysql.cursors
-import pusher
-from dotenv import load_dotenv
+from flask import Flask, render_template, request, jsonify, send_from_directory
 from flask_cors import CORS
-
-load_dotenv()
+import pusher
+import mysql.connector
+from mysql.connector import Error
+from datetime import datetime
+import os
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": ["https://frontendchats.vercel.app/", "http://localhost:5500"]}})
+CORS(app)
 
-# Configuración de Pusher (usar nombres de variables de entorno estándar y configurarlas en el .env)
+# Configuración de Pusher - REEMPLAZA CON TUS CREDENCIALES
 pusher_client = pusher.Pusher(
-    app_id=os.getenv('PUSHER_APP_ID'),
-    key=os.getenv('PUSHER_KEY'),
-    secret=os.getenv('PUSHER_SECRET'),
-    cluster=os.getenv('PUSHER_CLUSTER'),
+    app_id='2068509',
+    key='7efdd9d7e3e5057921f4',  # Tu key de Pusher
+    secret='c15e340a1ec6da70b58a',
+    cluster='us2',  # Tu cluster
     ssl=True
 )
 
-# Conexión a MySQL (usar nombres de variables de entorno estándar y configurarlas en el .env)
+# Configuración de MySQL - Usa variables de entorno o valores por defecto
+MYSQL_CONFIG = {
+    'host': os.getenv('MYSQL_HOST', 'localhost'),
+    'user': os.getenv('MYSQL_USER', 'root'),
+    'password': os.getenv('MYSQL_PASSWORD', ''),
+    'database': os.getenv('MYSQL_DATABASE', 'mensaje_db')
+}
+
 def get_db_connection():
-    return pymysql.connect(
-        host=os.getenv('MYSQL_HOST'),
-        user=os.getenv('MYSQL_USER'),
-        password=os.getenv('MYSQL_PASSWORD'),
-        database=os.getenv('MYSQL_DB'),
-        cursorclass=pymysql.cursors.DictCursor
-    )
+    """Obtener conexión a MySQL"""
+    try:
+        connection = mysql.connector.connect(**MYSQL_CONFIG)
+        return connection
+    except Error as e:
+        print(f"Error al conectar a MySQL: {e}")
+        return None
 
-# Crear tabla si no existe (solo para desarrollo)
-@app.before_request
-def create_table():
-    conn = get_db_connection()
-    with conn.cursor() as cursor:
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS messages (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                username VARCHAR(50),
-                message TEXT,
-                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-    conn.close()
+def init_database():
+    """Inicializar la base de datos y crear tabla si no existe"""
+    connection = get_db_connection()
+    if not connection:
+        print("⚠️ No se pudo conectar a MySQL. Verifica las credenciales.")
+        return False
+    
+    try:
+        cursor = connection.cursor()
+        # Crear base de datos si no existe
+        cursor.execute(f"CREATE DATABASE IF NOT EXISTS {MYSQL_CONFIG['database']}")
+        cursor.execute(f"USE {MYSQL_CONFIG['database']}")
+        
+        # Crear tabla de mensajes
+        create_table_query = """
+        CREATE TABLE IF NOT EXISTS messages (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            username VARCHAR(100) NOT NULL,
+            message TEXT NOT NULL,
+            timestamp VARCHAR(20) NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+        cursor.execute(create_table_query)
+        connection.commit()
+        print("✅ Base de datos y tabla inicializadas correctamente")
+        return True
+    except Error as e:
+        print(f"Error al inicializar la base de datos: {e}")
+        return False
+    finally:
+        if connection.is_connected():
+            cursor.close()
+            connection.close()
 
-# Endpoint para recibir mensajes
-@app.route('/messages', methods=['POST'])
+@app.route('/')
+def index():
+    # Servir el index.html ubicado en ../frontend
+    return send_from_directory('../frontend', 'index.html')
+
+@app.route('/send_message', methods=['POST'])
 def send_message():
-    data = request.json
-    username = data['username']
-    message = data['message']
+    try:
+        data = request.get_json()
+        username = data.get('username')
+        message = data.get('message')
+        
+        if not username or not message:
+            return jsonify({'error': 'Username y mensaje son requeridos'}), 400
+        
+        # Crear objeto mensaje con estructura unificada
+        timestamp = datetime.now().strftime('%H:%M:%S')
+        message_data = {
+            'username': username,
+            'message': message,
+            'timestamp': timestamp
+        }
+        
+        # Guardar mensaje en MySQL
+        connection = get_db_connection()
+        if connection:
+            try:
+                cursor = connection.cursor()
+                insert_query = """
+                INSERT INTO messages (username, message, timestamp)
+                VALUES (%s, %s, %s)
+                """
+                cursor.execute(insert_query, (username, message, timestamp))
+                connection.commit()
+                cursor.close()
+                connection.close()
+            except Error as e:
+                print(f"Error al guardar en MySQL: {e}")
+        
+        # Enviar mensaje a través de Pusher
+        pusher_client.trigger('my-channel', 'my-event', message_data)
+        
+        return jsonify({'status': 'success', 'message': message_data})
+    
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
-    # Guardar en MySQL
-    conn = get_db_connection()
-    with conn.cursor() as cursor:
-        cursor.execute("INSERT INTO messages (username, message) VALUES (%s, %s)", (username, message))
-        conn.commit()
-    conn.close()
-
-    # Enviar por Pusher
-    pusher_client.trigger('chat-channel', 'new-message', {
-        'username': username,
-        'message': message
-    })
-
-    return jsonify({'status': 'ok'})
-
-# Endpoint para obtener historial
-@app.route('/messages', methods=['GET'])
+@app.route('/get_messages', methods=['GET'])
 def get_messages():
-    conn = get_db_connection()
-    with conn.cursor() as cursor:
-        cursor.execute("SELECT * FROM messages ORDER BY timestamp ASC")
+    connection = get_db_connection()
+    if not connection:
+        return jsonify({'messages': []})
+    
+    try:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute("""
+            SELECT username, message, timestamp 
+            FROM messages 
+            ORDER BY created_at ASC
+        """)
         messages = cursor.fetchall()
-    conn.close()
-    return jsonify(messages)
-
-# Health check para Render
-@app.route('/health')
-def health():
-    return "OK", 200
+        cursor.close()
+        connection.close()
+        return jsonify({'messages': messages})
+    except Error as e:
+        print(f"Error al obtener mensajes: {e}")
+        return jsonify({'messages': []})
 
 if __name__ == '__main__':
-    app.run(debug=True, port=5001)
+    # Inicializar la base de datos al iniciar
+    init_database()
+    app.run(debug=True, host='0.0.0.0', port=5001)
