@@ -8,7 +8,7 @@ from flask_cors import CORS
 load_dotenv()
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": ["https://tu-frontend.vercel.app", "http://localhost:5500"]}})
+CORS(app, resources={r"/*": {"origins": ["https://frontendchats.vercel.app/", "http://localhost:5500"]}})
 
 # Configuración de Pusher (usar nombres de variables de entorno estándar y configurarlas en el .env)
 pusher_client = pusher.Pusher(
